@@ -1,0 +1,26 @@
+services:
+  codex:
+    image: ${CODEX_IMAGE:-ghcr.io/antoinecorbel7/codex-nas-ssh:latest}
+    hostname: codex-nas
+    restart: unless-stopped
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+    ports:
+      - "${SSH_PORT:-2222}:22"
+    volumes:
+      - type: bind
+        source: ${AUTHORIZED_KEYS_PATH:?Set AUTHORIZED_KEYS_PATH to an SSH public-key file on the NAS}
+        target: /run/secrets/codex_authorized_keys
+        read_only: true
+      - type: bind
+        source: ${WORKSPACE_PATH:?Set WORKSPACE_PATH to the project directory on the NAS}
+        target: /workspace
+      - type: bind
+        source: ${CODEX_DATA_PATH:?Set CODEX_DATA_PATH to a persistent directory on the NAS}/home
+        target: /home/codex
+      - type: bind
+        source: ${CODEX_DATA_PATH:?Set CODEX_DATA_PATH to a persistent directory on the NAS}/ssh
+        target: /var/lib/codex-ssh
+    security_opt:
+      - no-new-privileges:true

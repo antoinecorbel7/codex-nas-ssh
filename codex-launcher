@@ -1,0 +1,16 @@
+#!/bin/sh
+
+set -eu
+
+current="/home/codex/.codex/packages/standalone/current"
+
+if [ -x "${current}/bin/codex" ]; then
+  exec "${current}/bin/codex" "$@"
+fi
+
+if [ -x "${current}/codex" ]; then
+  exec "${current}/codex" "$@"
+fi
+
+echo "Codex standalone installation is unavailable under ${current}." >&2
+exit 127

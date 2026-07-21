@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+readonly user_name="codex"
+readonly home_dir="/home/codex"
+readonly codex_home="${home_dir}/.codex"
+readonly standalone_root="${codex_home}/packages/standalone"
+readonly current_install="${standalone_root}/current"
+readonly authorized_keys_source="${AUTHORIZED_KEYS_FILE:-/run/secrets/codex_authorized_keys}"
+
+die() {
+  printf 'codex-nas-ssh: %s\n' "$*" >&2
+  exit 1
+}
+
+validate_id() {
+  local label="$1"
+  local value="$2"
+
+  [[ "${value}" =~ ^[1-9][0-9]*$ ]] || die "${label} must be a positive numeric ID, got: ${value}"
+}
+
+ensure_real_directory() {
+  local path="$1"
+  local mode="$2"
+
+  [[ ! -L "${path}" ]] || die "${path} must not be a symbolic link"
+  if [[ -e "${path}" && ! -d "${path}" ]]; then
+    die "${path} must be a directory"
+  fi
+  if [[ ! -e "${path}" ]]; then
+    install --directory --owner "${user_name}" --group "${user_name}" \
+      --mode "${mode}" "${path}"
+  else
+    chown --no-dereference "${user_name}:${user_name}" "${path}"
+    chmod "${mode}" "${path}"
+  fi
+}
+
+puid="${PUID:-1000}"
+pgid="${PGID:-1000}"
+validate_id PUID "${puid}"
+validate_id PGID "${pgid}"
+
+existing_user="$(getent passwd "${puid}" | cut -d: -f1 | head -n 1 || true)"
+if [[ -n "${existing_user}" && "${existing_user}" != "${user_name}" ]]; then
+  die "PUID ${puid} is already assigned to image user ${existing_user}"
+fi
+
+if [[ "$(id --group "${user_name}")" != "${pgid}" ]]; then
+  groupmod --non-unique --gid "${pgid}" "${user_name}"
+fi
+
+if [[ "$(id --user "${user_name}")" != "${puid}" ]]; then
+  usermod --non-unique --uid "${puid}" "${user_name}"
+fi
+
+[[ ! -L "${home_dir}" ]] || die "${home_dir} must not be a symbolic link"
+if [[ ! -e "${home_dir}" ]]; then
+  install --directory --owner "${user_name}" --group "${user_name}" --mode 0755 \
+    "${home_dir}"
+fi
+[[ -d "${home_dir}" ]] || die "${home_dir} must be a directory"
+
+# UID/GID changes require relabeling persisted state. -h and the default -P
+# traversal ensure that links owned by the user are never followed as root.
+chown --recursive --no-dereference "${user_name}:${user_name}" "${home_dir}"
+
+ensure_real_directory "${codex_home}" 0700
+ensure_real_directory "${codex_home}/packages" 0700
+ensure_real_directory "${standalone_root}" 0700
+
+# The desktop app's managed daemon requires the standalone installation layout
+# at ~/.codex/packages/standalone/current/codex. Seed it from the verified image
+# package, then preserve official managed updates stored below releases/.
+if [[ -e "${current_install}" && ! -L "${current_install}" ]]; then
+  die "${current_install} must be a symbolic link"
+fi
+current_target="$(readlink -f "${current_install}" 2>/dev/null || true)"
+case "${current_target}" in
+  /opt/codex | "${standalone_root}"/releases/*)
+    if [[ ! -x "${current_target}/codex" && ! -x "${current_target}/bin/codex" ]]; then
+      current_target=""
+    fi
+    ;;
+  *)
+    current_target=""
+    ;;
+esac
+if [[ -z "${current_target}" ]]; then
+  rm -f "${current_install}"
+  ln --symbolic /opt/codex "${current_install}"
+fi
+chown --no-dereference "${user_name}:${user_name}" "${current_install}"
+
+if [[ -L "${codex_home}/config.toml" ]]; then
+  die "${codex_home}/config.toml must not be a symbolic link"
+fi
+if [[ -e "${codex_home}/config.toml" && ! -f "${codex_home}/config.toml" ]]; then
+  die "${codex_home}/config.toml must be a regular file"
+fi
+if [[ ! -f "${codex_home}/config.toml" ]]; then
+  {
+    printf '%s\n' '# Docker is the outer sandbox; mount only directories Codex may access.'
+    printf '%s\n' 'approval_policy = "on-request"'
+    printf '%s\n' 'sandbox_mode = "danger-full-access"'
+  } >"${codex_home}/config.toml"
+  chmod 0600 "${codex_home}/config.toml"
+fi
+chown "${user_name}:${user_name}" "${codex_home}/config.toml"
+
+[[ -s "${authorized_keys_source}" ]] || die \
+  "mount a non-empty authorized_keys file at ${authorized_keys_source}"
+ssh-keygen -l -f "${authorized_keys_source}" >/dev/null 2>&1 || die \
+  "${authorized_keys_source} does not contain a valid SSH public key"
+
+install --directory --mode 0755 /run/sshd
+rm -f /run/sshd/codex_authorized_keys
+install --owner root --group root --mode 0644 \
+  "${authorized_keys_source}" /run/sshd/codex_authorized_keys
+
+[[ ! -L /var/lib/codex-ssh ]] || die "/var/lib/codex-ssh must not be a symbolic link"
+if [[ -e /var/lib/codex-ssh && ! -d /var/lib/codex-ssh ]]; then
+  die "/var/lib/codex-ssh must be a directory"
+fi
+install --directory --mode 0700 /var/lib/codex-ssh
+chown root:root /var/lib/codex-ssh
+chmod 0700 /var/lib/codex-ssh
+rm -f /var/lib/codex-ssh/authorized_keys
+if [[ ! -s /var/lib/codex-ssh/ssh_host_ed25519_key ]]; then
+  ssh-keygen -q -t ed25519 -N '' -f /var/lib/codex-ssh/ssh_host_ed25519_key
+fi
+chmod 0600 /var/lib/codex-ssh/ssh_host_ed25519_key
+chmod 0644 /var/lib/codex-ssh/ssh_host_ed25519_key.pub
+
+exec "$@"
